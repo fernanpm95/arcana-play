@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="es">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<title>ARCANA · La Fragua</title>
+	<!-- Configurar en la copia de despliegue. Vacío permite solo ensayos en este PC. -->
+	<script>window.arcanaDuelServer = "wss://arcana-duelo.onrender.com/duelo"</script>
+	<link rel="icon" href="data:,">
+	<style>
+		html, body { margin: 0; height: 100%; background: #0c1928; color: #98e7d4; }
+		canvas { position: fixed; inset: 0; max-width: 100vw; max-height: 100%; outline: none; touch-action: none; }
+		#fullscreen {
+			position: fixed; transform: translate(-50%,-50%); touch-action: manipulation;
+			padding: 0; border-radius: 50%; border: 1px solid #897252;
+			background: #081623ed; color: #fff1ce; cursor: pointer;
+		}
+		#fullscreen svg { width: 58%; vertical-align: middle; }
+		#fullscreen:focus-visible { outline: 2px solid #98e7d4; }
+		#fullscreen[aria-pressed=true] path { transform: rotate(180deg); transform-box: fill-box; transform-origin: center; }
+		canvas:active ~ #fullscreen { pointer-events: none; }
+		#full-error { position: fixed; top: 20%; width: 100%; text-align: center; pointer-events: none; }
+		#full-error:not(:empty) { background: #081623ed; padding: 6px 0; }
+		.safe { position: fixed; top: 0; left: 0; visibility: hidden; pointer-events: none; }
+		#safe-start {
+			width: env(safe-area-inset-left, 0px); height: env(safe-area-inset-top, 0px);
+		}
+		#safe-end {
+			width: env(safe-area-inset-right, 0px); height: env(safe-area-inset-bottom, 0px);
+		}
+		#status {
+			position: fixed; inset: 0; display: grid; place-content: center;
+			background: #0c1928; text-align: center; padding: 2rem;
+			font: 18px/1.6 system-ui, sans-serif; white-space: pre-line;
+		}
+	</style>
+	
+</head>
+<body>
+	<div class="safe" id="safe-start" aria-hidden="true"></div>
+	<div class="safe" id="safe-end" aria-hidden="true"></div>
+	<canvas id="canvas" tabindex="0" aria-label="ARCANA · WASD para moverte, U I O P para combinar, E lanzar, Q personal, Esc cancelar y espacio esquivar"></canvas>
+	<button id="fullscreen" type="button" hidden>
+		<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+			<path d="M3 9V3H9"/><path d="M15 3H21V9"/><path d="M21 15V21H15"/><path d="M9 21H3V15"/>
+		</svg>
+	</button>
+	<div id="full-error" role="status"></div>
+	<div id="status" role="status">ARCANA · Cargando…</div>
+	<script src="index.js"></script>
+	<script>
+		const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":35869916,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+		const GODOT_THREADS_ENABLED = false;
+		const notice = document.getElementById("status");
+		const canvas = document.getElementById("canvas");
+		const full = document.getElementById("fullscreen");
+		const root = document.documentElement;
+		const enter = root.requestFullscreen || root.webkitRequestFullscreen;
+		const leave = document.exitFullscreen || document.webkitExitFullscreen;
+		const supported = enter && leave && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? true);
+		const expanded = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+		window.arcanaFullscreenSlot = (left, right, center) => {
+			const side = Math.min(44, (right-left)*innerWidth - 8, 2*center*innerHeight - 4);
+			full.hidden = !supported || side < 20;
+			full.style.width = full.style.height = side + "px";
+			full.style.left = (left+right)*50 + "%";
+			full.style.top = center*100 + "%";
+		};
+		function syncFullscreen() {
+			full.title = expanded() ? "Salir de pantalla completa" : "Pantalla completa";
+			full.setAttribute("aria-label", full.title);
+			full.setAttribute("aria-pressed", String(expanded()));
+		}
+		let errorTimer;
+		function fullError() {
+			syncFullscreen();
+			const message = document.getElementById("full-error");
+			message.textContent = "El navegador impidió cambiar la pantalla completa.";
+			clearTimeout(errorTimer);
+			errorTimer = setTimeout(() => message.textContent = "", 3000);
+		}
+		syncFullscreen();
+		for (const prefix of ["", "webkit"]) {
+			document.addEventListener(prefix + "fullscreenerror", fullError);
+			document.addEventListener(prefix + "fullscreenchange", () => {
+				syncFullscreen();
+				document.getElementById("full-error").textContent = "";
+				window.dispatchEvent(new Event("arcana-insets"));
+			});
+		}
+		full.addEventListener("mousedown", event => event.preventDefault());
+		full.addEventListener("click", async () => {
+			canvas.focus({preventScroll:true});
+			try {
+				if (expanded()) await leave.call(document);
+				else await enter.call(root);
+			} catch {
+				fullError();
+			}
+		});
+		// Un giro de 180° puede intercambiar los recortes sin cambiar el tamaño útil.
+		const startInset = document.getElementById("safe-start");
+		const endInset = document.getElementById("safe-end");
+		window.arcanaInsets = () => {
+			const a = startInset.getBoundingClientRect(), b = endInset.getBoundingClientRect();
+			const w = innerWidth || 1, h = innerHeight || 1;
+			return {left:a.width/w, top:a.height/h, right:1-b.width/w, bottom:1-b.height/h};
+		};
+		if ("ResizeObserver" in window) {
+			const observer = new ResizeObserver(() => window.dispatchEvent(new Event("arcana-insets")));
+			observer.observe(startInset);
+			observer.observe(endInset);
+		}
+		canvas.addEventListener("webglcontextlost", () => {
+			notice.textContent = "Se interrumpió el dibujo de WebGL.\nSi no se recupera, recarga la página para iniciar otra sesión.";
+			document.body.appendChild(notice);
+		});
+		canvas.addEventListener("webglcontextrestored", () => notice.remove());
+		// El clic de compatibilidad no es una pulsación de ratón independiente.
+		for (const type of ["mousedown", "mousemove", "mouseup"]) {
+			window.addEventListener(type, event => {
+				if (event.sourceCapabilities?.firesTouchEvents) event.stopImmediatePropagation();
+			}, true);
+		}
+		// La plantilla 4.8 usa pointermove como movimiento de ratón, incluso
+		// cuando el puntero tiene su propia ruta touchmove.
+		window.addEventListener("pointermove", event => {
+			if (event.pointerType === "touch") event.stopImmediatePropagation();
+		}, true);
+
+		async function start() {
+			const missing = Engine.getMissingFeatures({threads: GODOT_THREADS_ENABLED});
+			if (missing.length) throw new Error(missing.join("\n"));
+
+			// El laboratorio solo usa memoria, incluso con IndexedDB bloqueado.
+			const engine = new Engine({...GODOT_CONFIG, persistentPaths: []});
+			await engine.startGame({
+				onProgress(current, total) {
+					if (total > 0) {
+						notice.textContent = "ARCANA · Cargando " + Math.round(current * 100 / total) + " %";
+					}
+				}
+			});
+			notice.remove();
+		}
+
+		start().catch(error => {
+			console.error(error);
+			notice.textContent = "No se pudo iniciar ARCANA.\n" + error;
+		});
+	</script>
+</body>
+</html>
+
