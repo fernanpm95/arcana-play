@@ -47,7 +47,7 @@
 	<div id="status" role="status">ARCANA · Cargando…</div>
 	<script src="index.js"></script>
 	<script>
-		const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":78801312,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+		const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":78805168,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 		const GODOT_THREADS_ENABLED = false;
 		const notice = document.getElementById("status");
 		const canvas = document.getElementById("canvas");
@@ -57,6 +57,98 @@
 		const leave = document.exitFullscreen || document.webkitExitFullscreen;
 		const supported = enter && leave && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? true);
 		const expanded = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+		// Descomprime las imágenes del mundo en segundo plano: hacerlo en el hilo del juego lo paraba al andar.
+		// Entra el archivo .ctex de Godot en base64 y sale el mismo contenido en bruto, con sus reducciones; null si no se puede.
+		window.arcanaUnpack = (() => {
+			if (!window.Worker || !window.OffscreenCanvas || !window.createImageBitmap) return null;
+			function job() {
+				let flat, deep, sheet;
+				// El lienzo normal pierde precisión donde hay transparencia; esos se leen por WebGL.
+				const opaque = (bitmap, w, h) => {
+					flat ||= new OffscreenCanvas(1, 1).getContext("2d", {willReadFrequently: true});
+					flat.canvas.width = w;
+					flat.canvas.height = h;
+					flat.drawImage(bitmap, 0, 0);
+					return flat.getImageData(0, 0, w, h).data;
+				};
+				const clear = (bitmap, w, h) => {
+					if (!deep) {
+						deep = new OffscreenCanvas(1, 1).getContext("webgl2");
+						sheet = deep.createTexture();
+						deep.bindTexture(deep.TEXTURE_2D, sheet);
+						deep.bindFramebuffer(deep.FRAMEBUFFER, deep.createFramebuffer());
+						deep.pixelStorei(deep.UNPACK_COLORSPACE_CONVERSION_WEBGL, deep.NONE);
+					}
+					deep.texImage2D(deep.TEXTURE_2D, 0, deep.RGBA, deep.RGBA, deep.UNSIGNED_BYTE, bitmap);
+					deep.framebufferTexture2D(deep.FRAMEBUFFER, deep.COLOR_ATTACHMENT0, deep.TEXTURE_2D, sheet, 0);
+					const out = new Uint8Array(w * h * 4);
+					deep.readPixels(0, 0, w, h, deep.RGBA, deep.UNSIGNED_BYTE, out);
+					if (deep.getError()) throw new Error("WebGL");
+					return out;
+				};
+				// Algunos navegadores alteran a propósito lo que se lee de un lienzo.
+				const honest = () => {
+					const c = new OffscreenCanvas(16, 16).getContext("2d", {willReadFrequently: true});
+					const p = c.createImageData(16, 16);
+					for (let i = 0; i < p.data.length; i++) p.data[i] = i % 4 === 3 ? 255 : i * 37 % 256;
+					c.putImageData(p, 0, 0);
+					return c.getImageData(0, 0, 16, 16).data.every((v, i) => Math.abs(v - p.data[i]) <= 1);
+				};
+				let good;
+				onmessage = async ({data: [id, text]}) => {
+					try {
+						good ??= honest();
+						if (!good) throw new Error("lienzo");
+						const raw = Uint8Array.from(atob(text), c => c.charCodeAt(0));
+						const view = new DataView(raw.buffer);
+						const [kind, levels, format] = [view.getUint32(36, true), view.getUint32(44, true), view.getUint32(48, true)];
+						let w = view.getUint16(40, true), h = view.getUint16(42, true), at = 52;
+						if (kind !== 2 || format !== 4 && format !== 5) throw new Error("formato");
+						const parts = [], [wide, tall] = [w, h];
+						for (let i = 0; i <= levels; i++) {
+							const size = view.getUint32(at, true);
+							const blob = new Blob([raw.subarray(at + 4, at + 4 + size)], {type: "image/webp"});
+							const bitmap = await createImageBitmap(blob, {premultiplyAlpha: "none", colorSpaceConversion: "none"});
+							if (bitmap.width !== w || bitmap.height !== h) throw new Error("medidas");
+							const all = format === 5 ? clear(bitmap, w, h) : opaque(bitmap, w, h);
+							bitmap.close();
+							if (format === 4) {
+								const rgb = new Uint8Array(w * h * 3);
+								for (let a = 0, b = 0; b < rgb.length; a += 4) { rgb[b++] = all[a]; rgb[b++] = all[a + 1]; rgb[b++] = all[a + 2]; }
+								parts.push(rgb);
+							} else parts.push(all);
+							at += 4 + size;
+							w = Math.max(1, w >> 1);
+							h = Math.max(1, h >> 1);
+						}
+						const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+						let to = 0;
+						for (const p of parts) { out.set(p, to); to += p.length; }
+						postMessage([id, wide, tall, levels, format, out.buffer], [out.buffer]);
+					} catch (error) {
+						postMessage([id, 0, 0, 0, 0, null]);
+					}
+				};
+			}
+			const waiting = new Map();
+			let team, next = 0;
+			try {
+				const link = URL.createObjectURL(new Blob([`(${job})()`], {type: "text/javascript"}));
+				team = [new Worker(link), new Worker(link)];
+			} catch (error) {
+				return null;
+			}
+			for (const one of team) one.onmessage = ({data}) => {
+				const done = waiting.get(data[0]);
+				waiting.delete(data[0]);
+				done(...data);
+			};
+			return {ask(text, done) {
+				waiting.set(++next, done);
+				team[next % team.length].postMessage([next, text]);
+				return next;
+			}};
+		})();
 		window.arcanaFullscreenSlot = (left, right, center) => {
 			const side = Math.min(44, (right-left)*innerWidth - 8, 2*center*innerHeight - 4);
 			full.hidden = !supported || side < 20;
